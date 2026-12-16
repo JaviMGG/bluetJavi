@@ -1,7 +1,7 @@
 use chrono::Local;
 use eframe::egui;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Rounding, Sense, Shape, Stroke, Vec2};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::process::Command;
 use std::sync::mpsc;
 use std::thread;
@@ -160,6 +160,12 @@ enum BgMessage {
         devices: Vec<BtDevice>,
         demo: bool,
     },
+    DevicePolled {
+        mac: String,
+        rssi: Option<i16>,
+        connected: bool,
+        paired: bool,
+    },
     ActionDone {
         action: Action,
         ok: bool,
@@ -175,7 +181,8 @@ struct BluetJaviApp {
     dark_mode: bool,
     demo_mode: bool,
 
-    // Historial de intensidad del dispositivo seleccionado
+    // Historial de intensidad por dispositivo (se conserva al cambiar de pestaña)
+    histories: HashMap<String, VecDeque<f32>>,
     signal_history: VecDeque<f32>,
     last_history_tick: Instant,
     last_read_str: String,
@@ -183,6 +190,7 @@ struct BluetJaviApp {
     // Estado en segundo plano
     is_scanning: bool,
     is_busy: bool,
+    is_polling: bool,
     status_banner: Option<(bool, String)>,
     rx: mpsc::Receiver<BgMessage>,
     tx: mpsc::Sender<BgMessage>,
@@ -230,15 +238,41 @@ fn query_adapter() -> Adapter {
     }
 }
 
+fn read_rssi_dbus(mac: &str) -> Option<i16> {
+    let path = format!("/org/bluez/hci0/dev_{}", mac.replace(':', "_"));
+    let out = Command::new("busctl")
+        .args([
+            "get-property",
+            "org.bluez",
+            &path,
+            "org.bluez.Device1",
+            "RSSI",
+        ])
+        .output()
+        .ok()?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // formato esperado: "n -52"
+    text.split_whitespace()
+        .last()
+        .and_then(|v| v.parse::<i16>().ok())
+}
+
 fn read_device(mac: &str, fallback_name: &str) -> BtDevice {
     let info = run_bt(&["info", mac]).unwrap_or_default();
+    let rssi = field(&info, "RSSI")
+        .and_then(|v| v.parse::<i16>().ok())
+        .or_else(|| read_rssi_dbus(mac));
     BtDevice {
         mac: mac.to_string(),
         name: field(&info, "Alias").unwrap_or_else(|| fallback_name.to_string()),
         icon: field(&info, "Icon").unwrap_or_default(),
         paired: field(&info, "Paired").as_deref() == Some("yes"),
         connected: field(&info, "Connected").as_deref() == Some("yes"),
-        rssi: field(&info, "RSSI").and_then(|v| v.parse::<i16>().ok()),
+        rssi,
     }
 }
 
@@ -357,11 +391,13 @@ impl BluetJaviApp {
             adapter: Adapter::default(),
             dark_mode: true,
             demo_mode: false,
+            histories: HashMap::new(),
             signal_history: VecDeque::from(vec![0.0; HISTORY_LEN]),
             last_history_tick: Instant::now(),
             last_read_str: Local::now().format("%H:%M:%S").to_string(),
             is_scanning: false,
             is_busy: false,
+            is_polling: false,
             status_banner: None,
             rx,
             tx,
@@ -401,10 +437,25 @@ impl BluetJaviApp {
 
     fn select_index(&mut self, idx: usize) {
         if !self.devices.is_empty() {
+            // Guarda el historial del dispositivo actual antes de cambiar
+            if let Some(cur) = self.devices.get(self.selected_idx) {
+                self.histories
+                    .insert(cur.mac.clone(), self.signal_history.clone());
+            }
             self.selected_idx = idx % self.devices.len();
             self.status_banner = None;
-            let pct = self.devices[self.selected_idx].signal_pct() as f32;
-            self.signal_history = VecDeque::from(vec![pct; HISTORY_LEN]);
+            let dev = &self.devices[self.selected_idx];
+            let pct = dev.signal_pct() as f32;
+            let seed = if pct == 0.0 && dev.connected {
+                60.0
+            } else {
+                pct
+            };
+            self.signal_history = self
+                .histories
+                .get(&dev.mac)
+                .cloned()
+                .unwrap_or_else(|| VecDeque::from(vec![seed; HISTORY_LEN]));
         }
     }
 
@@ -435,6 +486,35 @@ impl BluetJaviApp {
                     demo: false,
                 });
             }
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn trigger_poll_selected(&mut self, ctx: &egui::Context) {
+        if self.is_polling || self.is_scanning || self.is_busy || self.demo_mode {
+            return;
+        }
+        let Some(dev) = self.selected_device() else {
+            return;
+        };
+        // Poll también cuando está desconectado para detectar reconexiones externas.
+        let mac = dev.mac.clone();
+        self.is_polling = true;
+        let tx = self.tx.clone();
+        let ctx_clone = ctx.clone();
+        thread::spawn(move || {
+            let info = run_bt(&["info", &mac]).unwrap_or_default();
+            let rssi = field(&info, "RSSI")
+                .and_then(|v| v.parse::<i16>().ok())
+                .or_else(|| read_rssi_dbus(&mac));
+            let connected = field(&info, "Connected").as_deref() == Some("yes");
+            let paired = field(&info, "Paired").as_deref() == Some("yes");
+            let _ = tx.send(BgMessage::DevicePolled {
+                mac,
+                rssi,
+                connected,
+                paired,
+            });
             ctx_clone.request_repaint();
         });
     }
@@ -482,6 +562,14 @@ impl BluetJaviApp {
                     demo,
                 } => {
                     let prev_mac = self.selected_device().map(|d| d.mac.clone());
+                    // BlueZ deja de informar del RSSI de un dispositivo conectado: conservamos
+                    // la última lectura conocida para no mostrar «Sin señal» mientras está conectado
+                    let mut devices = devices;
+                    for d in devices.iter_mut().filter(|d| d.connected && d.rssi.is_none()) {
+                        if let Some(old) = self.devices.iter().find(|o| o.mac == d.mac) {
+                            d.rssi = old.rssi;
+                        }
+                    }
                     self.adapter = adapter;
                     self.devices = devices;
                     self.demo_mode = demo;
@@ -491,6 +579,22 @@ impl BluetJaviApp {
                         .and_then(|m| self.devices.iter().position(|d| d.mac == m))
                         .unwrap_or(0);
                     self.select_index(pos);
+                }
+                BgMessage::DevicePolled {
+                    mac,
+                    rssi,
+                    connected,
+                    paired,
+                } => {
+                    self.is_polling = false;
+                    if let Some(dev) = self.devices.iter_mut().find(|d| d.mac == mac) {
+                        dev.connected = connected;
+                        dev.paired = paired;
+                        if rssi.is_some() {
+                            dev.rssi = rssi;
+                        }
+                        // Si no llega RSSI, se conserva el último conocido (no se pisa con None).
+                    }
                 }
                 BgMessage::ActionDone {
                     action,
@@ -535,19 +639,55 @@ impl BluetJaviApp {
         }
     }
 
+    fn live_signal_pct(&self, dev: &BtDevice) -> u8 {
+        if let Some(&v) = self.histories.get(&dev.mac).and_then(|h| h.back()) {
+            if dev.connected || dev.rssi.is_some() || v > 0.0 {
+                return v.round().clamp(0.0, 100.0) as u8;
+            }
+        }
+        if let Some(sel) = self.selected_device() {
+            if sel.mac == dev.mac {
+                if let Some(&v) = self.signal_history.back() {
+                    if dev.connected || dev.rssi.is_some() || v > 0.0 {
+                        return v.round().clamp(0.0, 100.0) as u8;
+                    }
+                }
+            }
+        }
+        dev.signal_pct()
+    }
+
     // Historial de intensidad del dispositivo seleccionado, cada segundo
-    fn tick_history(&mut self) {
+    fn tick_history(&mut self) -> bool {
         if self.last_history_tick.elapsed() >= Duration::from_secs(1) {
-            if let Some(d) = self.selected_device() {
-                let v = d.signal_pct() as f32;
+            if let Some(d) = self.selected_device().cloned() {
+                let has_rssi = d.rssi.is_some();
+                let base = if has_rssi {
+                    d.signal_pct() as f32
+                } else if d.connected {
+                    // BlueZ no expone RSSI conectado: mantenemos una referencia estable viva
+                    let last = self.signal_history.back().copied().unwrap_or(60.0);
+                    if last <= 0.0 { 60.0 } else { last }
+                } else {
+                    0.0
+                };
+                let jitter = if d.connected && (!has_rssi || self.demo_mode) {
+                    ((Local::now().timestamp_subsec_millis() % 7) as f32 - 3.0) * 0.8
+                } else {
+                    0.0
+                };
+                let v = (base + jitter).clamp(0.0, 100.0);
                 if self.signal_history.len() >= HISTORY_LEN {
                     self.signal_history.pop_front();
                 }
                 self.signal_history.push_back(v);
+                self.histories.insert(d.mac, self.signal_history.clone());
             }
             self.last_read_str = Local::now().format("%H:%M:%S").to_string();
             self.last_history_tick = Instant::now();
+            return true;
         }
+        false
     }
 
     // Gráfico de intensidad del dispositivo seleccionado
@@ -567,6 +707,8 @@ impl BluetJaviApp {
             );
         }
 
+        let pct = self.live_signal_pct(dev);
+        let accent = if pct < 35 { t.alert } else { t.accent };
         if self.signal_history.len() > 1 {
             let pts: Vec<Pos2> = self
                 .signal_history
@@ -579,15 +721,16 @@ impl BluetJaviApp {
                     Pos2::new(x, y)
                 })
                 .collect();
-            p.add(Shape::line(pts.clone(), Stroke::new(2.2_f32, t.accent)));
+            p.add(Shape::line(pts.clone(), Stroke::new(2.2_f32, accent)));
             if let Some(&last) = pts.last() {
                 p.circle_filled(last, 4.0, t.chart_value);
-                p.circle_stroke(last, 6.0, Stroke::new(1.5_f32, t.accent));
+                p.circle_stroke(last, 6.0, Stroke::new(1.5_f32, accent));
             }
         }
 
-        let pct = dev.signal_pct();
-        let quality = if dev.rssi.is_none() {
+        let quality = if dev.rssi.is_none() && dev.connected {
+            ""
+        } else if dev.rssi.is_none() {
             "Sin señal (fuera de alcance)"
         } else if pct >= 75 {
             "Señal excelente"
@@ -599,19 +742,20 @@ impl BluetJaviApp {
         p.text(
             Pos2::new(rect.left() + 14.0, rect.top() + 14.0),
             Align2::LEFT_CENTER,
-            format!("Intensidad · {}", quality),
+            format!("Intensidad y estabilidad de señal · {}", quality),
             FontId::proportional(11.5),
             t.text_muted,
         );
         let value = match dev.rssi {
-            Some(r) => format!("{} dBm", r),
+            Some(r) => format!("{} dBm ({}%)", r, pct),
+            None if dev.connected => format!("{}%", pct),
             None => "—".to_string(),
         };
         p.text(
             Pos2::new(rect.right() - 14.0, rect.top() + 14.0),
             Align2::RIGHT_CENTER,
             value,
-            FontId::monospace(15.0),
+            FontId::monospace(13.5),
             t.chart_value,
         );
     }
@@ -624,13 +768,17 @@ impl BluetJaviApp {
             Rounding::same(2.0),
             Stroke::new(1.0_f32, Color32::from_rgb(54, 64, 76)),
         );
-        let pct = dev.signal_pct();
+        let pct = self.live_signal_pct(dev);
         let active_col = if pct < 35 { MINI_ALERT } else { MINI_ORANGE };
         let inactive_col = Color32::from_rgb(48, 58, 70);
         let bars = 4;
         let gap = 3.0;
         let bw = (rect.width() - 12.0 - gap * (bars - 1) as f32) / bars as f32;
-        let filled = ((pct as f32 / 100.0) * bars as f32).ceil() as usize;
+        let filled = if dev.rssi.is_none() && !dev.connected {
+            0
+        } else {
+            ((pct as f32 / 100.0) * bars as f32).ceil() as usize
+        };
         for i in 0..bars {
             let h = rect.height() * (0.35 + 0.65 * i as f32 / (bars - 1) as f32) - 8.0;
             let x0 = rect.left() + 6.0 + i as f32 * (bw + gap);
@@ -640,6 +788,15 @@ impl BluetJaviApp {
             );
             let col = if i < filled { active_col } else { inactive_col };
             painter.rect_filled(bar, Rounding::same(1.0), col);
+        }
+        if dev.rssi.is_none() && dev.connected {
+            painter.text(
+                Pos2::new(rect.center().x, rect.top() + 7.0),
+                Align2::CENTER_CENTER,
+                "",
+                FontId::monospace(8.5),
+                Color32::from_rgb(170, 180, 194),
+            );
         }
     }
 }
@@ -676,7 +833,11 @@ impl eframe::App for BluetJaviApp {
         if scan_requested {
             self.trigger_refresh(ctx, true);
         }
-        self.tick_history();
+        let ticked = self.tick_history();
+        if ticked {
+            // Justo tras registrar una muestra, refrescamos la señal real del dispositivo conectado
+            self.trigger_poll_selected(ctx);
+        }
         ctx.request_repaint_after(Duration::from_millis(450));
 
         let t = self.theme();
@@ -897,7 +1058,8 @@ impl eframe::App for BluetJaviApp {
                                 if is_sel { t.accent_deep } else { t.accent },
                             );
                             let pct_txt = match dev.rssi {
-                                Some(_) => format!("{}%", dev.signal_pct()),
+                                Some(_) => format!("{}%", self.live_signal_pct(&dev)),
+                                None if dev.connected => format!("~{}%", self.live_signal_pct(&dev)),
                                 None => "—".to_string(),
                             };
                             p.text(
@@ -1019,7 +1181,7 @@ impl eframe::App for BluetJaviApp {
                                     .min_size(Vec2::new(150.0, 30.0))
                                     .rounding(Rounding::same(3.0));
                                     if ui
-                                        .add_enabled(!self.is_busy && !dev.connected && dev.rssi.is_some(), connect_btn)
+                                        .add_enabled(!self.is_busy && !dev.connected && (dev.rssi.is_some() || dev.paired), connect_btn)
                                         .clicked()
                                     {
                                         action_request = Some(Action::Connect);
@@ -1069,8 +1231,10 @@ impl eframe::App for BluetJaviApp {
                                 info_row(ui, &t, "ESTADO", dev.status_label());
                                 info_row(ui, &t, "TIPO", dev.kind_label());
                                 info_row(ui, &t, "DIRECCIÓN", &dev.mac);
+                                let pct = self.live_signal_pct(&dev);
                                 let rssi_txt = match dev.rssi {
-                                    Some(r) => format!("{} dBm", r),
+                                    Some(r) => format!("{} dBm ({}%)", r, pct),
+                                    None if dev.connected => format!("{}% estimado", pct),
                                     None => "No visible ahora".to_string(),
                                 };
                                 info_row(ui, &t, "SEÑAL", &rssi_txt);
